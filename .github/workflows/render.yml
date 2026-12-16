@@ -3,17 +3,44 @@ on:
   workflow_dispatch:
 jobs:
   render:
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-22.04
     steps:
       - uses: actions/checkout@v4
-      - name: Install ffmpeg
-        run: sudo apt-get update && sudo apt-get install -y ffmpeg
+      - name: Install system libraries
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y ffmpeg libgl1 libglib2.0-0 fonts-dejavu-core
       - name: Setup Python
         uses: actions/setup-python@v5
         with:
           python-version: '3.11'
-      - name: Install libraries
-        run: pip install requests edge-tts pillow numpy onnxruntime opencv-python-headless arabic-reshaper python-bidi
+      - name: Install Python libraries
+        run: |
+          python -m pip install --upgrade pip
+          pip install requests edge-tts pillow numpy onnxruntime opencv-python-headless arabic-reshaper python-bidi
+      - name: Pre-download depth model (best effort)
+        run: |
+          mkdir -p work/fonts
+          python - << 'EOF'
+          import os, requests
+          urls = [
+              "https://huggingface.co/onnx-community/depth-anything-v2-small/resolve/main/onnx/model.onnx",
+              "https://hf-mirror.com/onnx-community/depth-anything-v2-small/resolve/main/onnx/model.onnx"
+          ]
+          for u in urls:
+              try:
+                  r = requests.get(u, timeout=120, headers={"User-Agent": "Mozilla/5.0"}, stream=True)
+                  if r.status_code == 200:
+                      with open("work/depth_model.onnx", "wb") as f:
+                          for chunk in r.iter_content(1024*1024):
+                              f.write(chunk)
+                      print("Model downloaded from", u)
+                      break
+                  else:
+                      print("Failed", u, r.status_code)
+              except Exception as e:
+                  print("Error", u, e)
+          EOF
       - name: Run video maker (AI 2.5D)
         run: python video_maker.py
       - name: QA Inspector
