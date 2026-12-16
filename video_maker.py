@@ -269,16 +269,8 @@ def build_video(images, script_text, out_mp4, size, session, input_name, in_h, i
     fps = 25
     total_frames = int(total_dur * fps)
 
-    cmd = [
-        "ffmpeg", "-y",
-        "-f", "rawvideo", "-pix_fmt", "rgb24", "-s", f"{W}x{H}", "-r", str(fps), "-i", "-",
-        "-i", audio_mp3, "-i", pad_wav,
-        "-filter_complex", "[1:a]volume=1.0[v];[2:a]volume=0.12[p];[v][p]amix=inputs=2:duration=first[a]",
-        "-map", "0:v", "-map", "[a]",
-        "-c:v", "libx264", "-preset", "veryfast", "-crf", "21", "-pix_fmt", "yuv420p",
-        "-c:a", "aac", "-b:a", "192k", "-shortest", out_mp4
-    ]
-    proc = subprocess.Popen(cmd, stdin=subprocess.PIPE)
+    frame_dir = f"work/{os.path.basename(out_mp4)}_frames"
+    os.makedirs(frame_dir, exist_ok=True)
 
     sweep_x = np.linspace(-1, 1, W, dtype=np.float32)
     sweep_y = np.linspace(-1, 1, H, dtype=np.float32)
@@ -330,10 +322,19 @@ def build_video(images, script_text, out_mp4, size, session, input_name, in_h, i
         cap_a = (cap[..., 3:4] / 255.0) * fade
         out = out * (1.0 - cap_a) + cap[..., :3] * cap_a
 
-        proc.stdin.write(np.clip(out, 0, 255).astype(np.uint8).tobytes())
+        frame_path = os.path.join(frame_dir, f"frame_{fidx:05d}.png")
+        Image.fromarray(np.clip(out, 0, 255).astype(np.uint8)).save(frame_path, compress_level=1)
 
-    proc.stdin.close()
-    proc.wait()
+    cmd = [
+        "ffmpeg", "-y",
+        "-framerate", str(fps), "-i", os.path.join(frame_dir, "frame_%05d.png"),
+        "-i", audio_mp3, "-i", pad_wav,
+        "-filter_complex", "[1:a]volume=1.0[v];[2:a]volume=0.12[p];[v][p]amix=inputs=2:duration=first[a]",
+        "-map", "0:v", "-map", "[a]",
+        "-c:v", "libx264", "-preset", "veryfast", "-crf", "21", "-pix_fmt", "yuv420p",
+        "-c:a", "aac", "-b:a", "192k", "-shortest", out_mp4
+    ]
+    subprocess.run(cmd, check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
 
 def load_depth_session():
     try:
