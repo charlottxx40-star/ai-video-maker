@@ -13,9 +13,45 @@ jobs:
         with:
           python-version: '3.11'
       - name: Install libraries
-        run: pip install requests edge-tts pillow arabic-reshaper python-bidi
-      - name: Run video maker
+        run: pip install requests edge-tts pillow numpy arabic-reshaper python-bidi
+      - name: Run video maker (2.5D)
         run: python video_maker.py
+      - name: QA Inspector (فحص الجودة التلقائي)
+        run: |
+          python - << 'EOF'
+          import os, json, subprocess, sys
+          def probe(path):
+              if not os.path.exists(path):
+                  return None, "الملف غير موجود"
+              size = os.path.getsize(path)
+              if size < 200000:
+                  return None, f"حجم الملف صغير جداً ({size} بايت)"
+              out = subprocess.check_output(["ffprobe","-v","error","-print_format","json","-show_format","-show_streams",path])
+              info = json.loads(out)
+              dur = float(info["format"]["duration"])
+              streams = info["streams"]
+              v = [s for s in streams if s["codec_type"]=="video"]
+              a = [s for s in streams if s["codec_type"]=="audio"]
+              if not v: return None, "لا يوجد مسار فيديو"
+              if not a: return None, "لا يوجد مسار صوت"
+              return {"size_kb": round(size/1024,1), "dur_s": round(dur,2), "w": v[0]["width"], "h": v[0]["height"]}, "ok"
+          errors = []
+          checks = [("long_video.mp4", 1280, 720, 30), ("short_video.mp4", 720, 1280, 15)]
+          for f, ew, eh, mind in checks:
+              res, msg = probe(f)
+              if not res:
+                  errors.append(f"{f}: {msg}")
+              else:
+                  if res["w"] != ew or res["h"] != eh:
+                      errors.append(f"{f}: دقة غير صحيحة {res['w']}x{res['h']}")
+                  if res["dur_s"] < mind:
+                      errors.append(f"{f}: المدة قصيرة جداً {res['dur_s']} ثانية")
+                  print(f"QA OK {f}: {res}")
+          if errors:
+              print("QA FAILED:", errors)
+              sys.exit(1)
+          print("QA ALL PASSED: الفيديوهات جاهزة وسليمة")
+          EOF
       - name: Upload videos
         uses: actions/upload-artifact@v4
         with:
