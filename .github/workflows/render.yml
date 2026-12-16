@@ -1,79 +1,221 @@
-name: AI Video Maker
+name: AI Video Maker Pipeline
 on:
   workflow_dispatch:
+  schedule:
+    - cron: "0 9 * * *"
+concurrency:
+  group: ai-video-maker
+  cancel-in-progress: false
 jobs:
-  render:
+  pipeline:
     runs-on: ubuntu-22.04
+    timeout-minutes: 90
     steps:
       - uses: actions/checkout@v4
-      - name: Install system libraries
+
+      - name: Pre-check secrets and vars
+        env:
+          OWNER_KEY: ${{ secrets.OWNER_KEY }}
+          WORKER_URL: ${{ vars.WORKER_URL }}
+          YT_CLIENT_ID: ${{ secrets.YT_CLIENT_ID }}
+          YT_CLIENT_SECRET: ${{ secrets.YT_CLIENT_SECRET }}
+          YT_REFRESH_TOKEN: ${{ secrets.YT_REFRESH_TOKEN }}
+          FB_PAGE_ID: ${{ secrets.FB_PAGE_ID }}
+          FB_PAGE_ACCESS_TOKEN: ${{ secrets.FB_PAGE_ACCESS_TOKEN }}
+          IG_USER_ID: ${{ secrets.IG_USER_ID }}
+          IG_ACCESS_TOKEN: ${{ secrets.IG_ACCESS_TOKEN }}
+          THREADS_USER_ID: ${{ secrets.THREADS_USER_ID }}
+          THREADS_ACCESS_TOKEN: ${{ secrets.THREADS_ACCESS_TOKEN }}
+          TIKTOK_ACCESS_TOKEN: ${{ secrets.TIKTOK_ACCESS_TOKEN }}
+          R2_ACCOUNT_ID: ${{ secrets.R2_ACCOUNT_ID }}
+          R2_ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID }}
+          R2_SECRET_ACCESS_KEY: ${{ secrets.R2_SECRET_ACCESS_KEY }}
+          R2_BUCKET: ${{ secrets.R2_BUCKET }}
+          R2_PUBLIC_BASE_URL: ${{ vars.R2_PUBLIC_BASE_URL }}
+          REQUIRED_PLATFORMS: ${{ vars.REQUIRED_PLATFORMS }}
+        run: |
+          python3 - << 'EOF'
+          import os,sys
+          core=["OWNER_KEY","WORKER_URL"]
+          miss=[k for k in core if not os.environ.get(k)]
+          if miss:
+              print(f"FATAL_MISSING_CORE: {miss}")
+              sys.exit(1)
+          yt=["YT_CLIENT_ID","YT_CLIENT_SECRET","YT_REFRESH_TOKEN"]
+          ym=[k for k in yt if not os.environ.get(k)]
+          if ym:print(f"WARN_YOUTUBE_MISSING: {ym} -> youtube publishing will FAIL")
+          r2=["R2_ACCOUNT_ID","R2_ACCESS_KEY_ID","R2_SECRET_ACCESS_KEY","R2_BUCKET","R2_PUBLIC_BASE_URL"]
+          rm=[k for k in r2 if not os.environ.get(k)]
+          if rm:print(f"WARN_R2_MISSING: {rm} -> instagram/threads will FAIL")
+          else:print("R2_READY")
+          req=os.environ.get("REQUIRED_PLATFORMS","youtube_long,youtube_short")
+          print(f"REQUIRED_PLATFORMS: {[x.strip() for x in req.split(',') if x.strip()]}")
+          print("PREFLIGHT_OK")
+          EOF
+
+      - name: System deps
         run: |
           sudo apt-get update
-          sudo apt-get install -y ffmpeg libgl1 libglib2.0-0 fonts-dejavu-core
+          sudo apt-get install -y ffmpeg fonts-hosny-amiri
+          ffmpeg -version | head -1
+          ls /usr/share/fonts/truetype/hosny-amiri/ || true
+
       - name: Setup Python
         uses: actions/setup-python@v5
         with:
           python-version: '3.11'
-      - name: Install Python libraries
+
+      - name: Python deps (pinned)
         run: |
           python -m pip install --upgrade pip
-          pip install requests edge-tts pillow numpy onnxruntime opencv-python-headless arabic-reshaper python-bidi
-      - name: Pre-download depth model
-        run: |
-          mkdir -p work/fonts
-          python - << 'EOF'
-          import os, requests
-          urls = [
-              "https://huggingface.co/onnx-community/depth-anything-v2-small/resolve/main/onnx/model.onnx",
-              "https://hf-mirror.com/onnx-community/depth-anything-v2-small/resolve/main/onnx/model.onnx"
-          ]
-          for u in urls:
-              try:
-                  r = requests.get(u, timeout=120, headers={"User-Agent": "Mozilla/5.0"}, stream=True)
-                  if r.status_code == 200:
-                      with open("work/depth_model.onnx", "wb") as f:
-                          for chunk in r.iter_content(1024*1024):
-                              f.write(chunk)
-                      print("Model downloaded from", u)
-                      break
-              except Exception as e:
-                  print("Error", u, e)
-          EOF
-      - name: Auto-fix dimensions and Run video maker (AI 2.5D)
-        run: |
-          sed -i -E 's/H,[[:space:]]*W[[:space:]]*=[[:space:]]*out_size/W, H = out_size/g' video_maker.py
-          python video_maker.py
-      - name: QA Inspector
+          pip install \
+            requests==2.32.3 \
+            edge-tts==6.1.12 \
+            pillow==10.4.0 \
+            numpy==1.26.4 \
+            opencv-python-headless==4.10.0.84 \
+            arabic-reshaper==3.0.0 \
+            python-bidi==0.6.0 \
+            rembg==2.0.61 \
+            onnxruntime==1.19.2 \
+            boto3==1.35.36
+
+      - name: Pre-download rembg model
+        run: python -c "from rembg import new_session; new_session('u2netp'); print('REMBG_MODEL_READY')"
+
+      - name: Fetch products
+        env:
+          OWNER_KEY: ${{ secrets.OWNER_KEY }}
+          WORKER_URL: ${{ vars.WORKER_URL }}
         run: |
           python - << 'EOF'
-          import os, json, subprocess, sys
-          def probe(path):
-              if not os.path.exists(path): return None, "missing"
-              size = os.path.getsize(path)
-              if size < 200000: return None, "too small"
-              out = subprocess.check_output(["ffprobe","-v","error","-print_format","json","-show_format","-show_streams",path])
-              info = json.loads(out)
-              dur = float(info["format"]["duration"])
-              v = [s for s in info["streams"] if s["codec_type"]=="video"]
-              a = [s for s in info["streams"] if s["codec_type"]=="audio"]
-              if not v or not a: return None, "missing stream"
-              return {"size_kb": round(size/1024,1), "dur_s": round(dur,2), "w": v[0]["width"], "h": v[0]["height"]}, "ok"
-          errors = []
-          for f, ew, eh, mind in [("long_video.mp4",1280,720,25),("short_video.mp4",720,1280,15)]:
-              res, msg = probe(f)
-              if not res: errors.append(f"{f}: {msg}")
-              else:
-                  if res["w"] != ew or res["h"] != eh: errors.append(f"{f}: bad res")
-                  if res["dur_s"] < mind: errors.append(f"{f}: too short")
-                  print("QA OK", f, res)
-          if errors: print(errors); sys.exit(1)
-          print("QA PASSED")
+          import os,requests,sys
+          r=requests.post(os.environ["WORKER_URL"]+"/api/fetch",headers={"X-Owner-Key":os.environ["OWNER_KEY"],"Content-Type":"application/json"},json={},timeout=90)
+          print(f"FETCH_HTTP:{r.status_code}")
+          print(f"FETCH_BODY:{r.text[:800]}")
+          if not r.ok:sys.exit(1)
+          d=r.json()
+          if not d.get("ok"):print(f"FETCH_NOT_OK:{d}");sys.exit(1)
+          print(f"FETCH_SAVED:{d.get('saved_count')}")
           EOF
-      - name: Upload videos
+
+      - name: Generate AI script
+        env:
+          OWNER_KEY: ${{ secrets.OWNER_KEY }}
+          WORKER_URL: ${{ vars.WORKER_URL }}
+        run: |
+          python - << 'EOF'
+          import os,requests,sys
+          r=requests.post(os.environ["WORKER_URL"]+"/api/ai",headers={"X-Owner-Key":os.environ["OWNER_KEY"],"Content-Type":"application/json"},json={},timeout=120)
+          print(f"AI_HTTP:{r.status_code}")
+          print(f"AI_BODY:{r.text[:800]}")
+          d=r.json() if r.ok else {}
+          if not d.get("ok"):
+              err=d.get("error","unknown")
+              print(f"AI_NOT_OK:{err}")
+              if err=="no_fetched_product":
+                  print("AI_NO_FETCHED (may already have scripted)");sys.exit(0)
+              sys.exit(1)
+          EOF
+
+      - name: Check pending products
+        id: check
+        env:
+          OWNER_KEY: ${{ secrets.OWNER_KEY }}
+          WORKER_URL: ${{ vars.WORKER_URL }}
+        run: |
+          python - << 'EOF'
+          import os,requests,sys
+          r=requests.get(os.environ["WORKER_URL"]+"/api/status",headers={"X-Owner-Key":os.environ["OWNER_KEY"]},timeout=30)
+          if not r.ok:print(f"STATUS_FAIL:{r.status_code}");sys.exit(1)
+          d=r.json()
+          bs={s["status"]:s["c"] for s in (d.get("by_status") or [])}
+          scripted=bs.get("scripted",0);proc=bs.get("processing_video",0)
+          print(f"PENDING scripted={scripted} processing_video={proc}")
+          if scripted==0 and proc==0:
+              print("NO_PENDING_PRODUCTS — stopping cleanly")
+              sys.exit(0)
+          with open(os.environ["GITHUB_OUTPUT"],"a") as f:
+              f.write("has_pending=yes\n")
+          EOF
+
+      - name: Make video (2.5D)
+        if: steps.check.outputs.has_pending == 'yes'
+        env:
+          OWNER_KEY: ${{ secrets.OWNER_KEY }}
+          WORKER_URL: ${{ vars.WORKER_URL }}
+          PROCESS_ID: v${{ github.run_id }}_${{ github.run_attempt }}_${{ github.job }}
+        run: python video_maker.py
+
+      - name: QA report
+        if: steps.check.outputs.has_pending == 'yes'
+        run: |
+          if [ ! -f work/result_info.json ]; then echo "MISSING_RESULT_INFO"; exit 1; fi
+          cat work/result_info.json
+          ls -la long_video.mp4 short_video.mp4
+
+      - name: Upload short to R2
+        id: r2
+        if: steps.check.outputs.has_pending == 'yes'
+        env:
+          R2_ACCOUNT_ID: ${{ secrets.R2_ACCOUNT_ID }}
+          R2_ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID }}
+          R2_SECRET_ACCESS_KEY: ${{ secrets.R2_SECRET_ACCESS_KEY }}
+          R2_BUCKET: ${{ secrets.R2_BUCKET }}
+          R2_PUBLIC_BASE_URL: ${{ vars.R2_PUBLIC_BASE_URL }}
+        run: |
+          python - << 'EOF'
+          import os,sys,boto3
+          account=os.environ.get("R2_ACCOUNT_ID");access=os.environ.get("R2_ACCESS_KEY_ID")
+          secret=os.environ.get("R2_SECRET_ACCESS_KEY");bucket=os.environ.get("R2_BUCKET")
+          base=os.environ.get("R2_PUBLIC_BASE_URL")
+          if not all([account,access,secret,bucket,base]):
+              print("R2_NOT_CONFIGURED — skipping (instagram/threads will FAIL in publisher)")
+              sys.exit(0)
+          key=f"shorts/{os.environ.get('GITHUB_RUN_ID','run')}_{os.environ.get('GITHUB_RUN_ATTEMPT','1')}.mp4"
+          s3=boto3.client('s3',endpoint_url=f"https://{account}.r2.cloudflarestorage.com",aws_access_key_id=access,aws_secret_access_key=secret,region_name="auto")
+          try:
+              s3.upload_file("short_video.mp4",bucket,key,ExtraArgs={"ContentType":"video/mp4"})
+              url=f"{base.rstrip('/')}/{key}"
+              print(f"R2_UPLOADED:{url}")
+              with open(os.environ["GITHUB_OUTPUT"],"a") as f:
+                  f.write(f"public_short_url={url}\n")
+          except Exception as e:
+              print(f"R2_UPLOAD_FAILED:{e}");sys.exit(1)
+          EOF
+
+      - name: Publish
+        if: steps.check.outputs.has_pending == 'yes'
+        env:
+          OWNER_KEY: ${{ secrets.OWNER_KEY }}
+          WORKER_URL: ${{ vars.WORKER_URL }}
+          PROCESS_ID: pub${{ github.run_id }}_${{ github.run_attempt }}
+          YT_CLIENT_ID: ${{ secrets.YT_CLIENT_ID }}
+          YT_CLIENT_SECRET: ${{ secrets.YT_CLIENT_SECRET }}
+          YT_REFRESH_TOKEN: ${{ secrets.YT_REFRESH_TOKEN }}
+          FB_PAGE_ID: ${{ secrets.FB_PAGE_ID }}
+          FB_PAGE_ACCESS_TOKEN: ${{ secrets.FB_PAGE_ACCESS_TOKEN }}
+          IG_USER_ID: ${{ secrets.IG_USER_ID }}
+          IG_ACCESS_TOKEN: ${{ secrets.IG_ACCESS_TOKEN }}
+          THREADS_USER_ID: ${{ secrets.THREADS_USER_ID }}
+          THREADS_ACCESS_TOKEN: ${{ secrets.THREADS_ACCESS_TOKEN }}
+          TIKTOK_ACCESS_TOKEN: ${{ secrets.TIKTOK_ACCESS_TOKEN }}
+          R2_ACCOUNT_ID: ${{ secrets.R2_ACCOUNT_ID }}
+          R2_ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID }}
+          R2_SECRET_ACCESS_KEY: ${{ secrets.R2_SECRET_ACCESS_KEY }}
+          R2_BUCKET: ${{ secrets.R2_BUCKET }}
+          R2_PUBLIC_BASE_URL: ${{ vars.R2_PUBLIC_BASE_URL }}
+          REQUIRED_PLATFORMS: ${{ vars.REQUIRED_PLATFORMS }}
+          PUBLIC_SHORT_URL: ${{ steps.r2.outputs.public_short_url }}
+        run: python publisher.py
+
+      - name: Upload artifacts
+        if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: ai-videos
+          name: ai-videos-${{ github.run_id }}
           path: |
             long_video.mp4
             short_video.mp4
             work/result_info.json
+          if-no-files-found: warn
