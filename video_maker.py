@@ -1,404 +1,419 @@
-import os
-import re
-import json
-import math
-import wave
-import asyncio
-import subprocess
+# video_maker.py v4
+import os,io,re,json,math,wave,time,shutil,uuid,hashlib,asyncio,subprocess
 import numpy as np
 import cv2
 import requests
-import onnxruntime as ort
 import edge_tts
-from PIL import Image, ImageDraw, ImageFont
+from PIL import Image,ImageDraw,ImageFont
 import arabic_reshaper
 from bidi.algorithm import get_display
 
-WORKER_URL = "https://enes3.ans-alhsen1.workers.dev/api/products"
-VOICE = "ar-SA-HamedNeural"
-FONT_PATH = "work/fonts/Almarai-Bold.ttf"
-FONT_URL = "https://github.com/google/fonts/raw/main/ofl/almarai/Almarai-Bold.ttf"
-MODEL_PATH = "work/depth_model.onnx"
-MODEL_URL = "https://huggingface.co/onnx-community/depth-anything-v2-small/resolve/main/onnx/model.onnx"
+WORKER_URL=os.environ.get("WORKER_URL","https://enes3.ans-alhsen1.workers.dev")
+OWNER_KEY=os.environ.get("OWNER_KEY","")
+VOICES=["ar-SA-HamedNeural","ar-EG-ShakirNeural","ar-SA-ZariyahNeural"]
+FPS=25
+PROCESS_ID=os.environ.get("PROCESS_ID",uuid.uuid4().hex[:12])
+RUN_DIR=os.path.join("work","run_"+PROCESS_ID)
+os.makedirs(RUN_DIR,exist_ok=True)
+os.makedirs("work/fonts",exist_ok=True)
 
-os.makedirs("work/fonts", exist_ok=True)
+FONT_SYS=["/usr/share/fonts/truetype/hosny-amiri/Amiri-Bold.ttf","/usr/share/fonts/truetype/noto/NotoSansArabic-Bold.ttf","/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf"]
+FONT_DL=["https://raw.githubusercontent.com/google/fonts/main/ofl/amiri/Amiri-Bold.ttf","https://raw.githubusercontent.com/google/fonts/main/ofl/almarai/Almarai-Bold.ttf"]
 
-def download_file(url, path):
-    r = requests.get(url, timeout=120, headers={"User-Agent": "Mozilla/5.0"})
-    r.raise_for_status()
-    with open(path, "wb") as f:
-        f.write(r.content)
+def hdr():
+    h={"User-Agent":"Mozilla/5.0"}
+    if OWNER_KEY:h["X-Owner-Key"]=OWNER_KEY
+    return h
 
-def prepare_font():
-    if not os.path.exists(FONT_PATH):
+def wget_json(path,method="GET",body=None):
+    url=WORKER_URL+path
+    if method=="GET":r=requests.get(url,headers=hdr(),timeout=30)
+    else:r=requests.post(url,headers={**hdr(),"Content-Type":"application/json"},data=json.dumps(body or {}),timeout=30)
+    if not r.ok:raise RuntimeError(f"worker_{method}_{path}_{r.status_code}:{r.text[:200]}")
+    d=r.json()
+    if not d.get("ok"):raise RuntimeError(f"worker_{path}_not_ok:{json.dumps(d)[:300]}")
+    return d
+
+def resolve_font():
+    for p in FONT_SYS:
+        if os.path.exists(p) and os.path.getsize(p)>1000:return p
+    dest="work/fonts/Amiri-Bold.ttf"
+    if os.path.exists(dest) and os.path.getsize(dest)>1000:return dest
+    for u in FONT_DL:
         try:
-            download_file(FONT_URL, FONT_PATH)
-        except Exception:
-            fallback = "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf"
-            if os.path.exists(fallback):
-                import shutil
-                shutil.copy(fallback, FONT_PATH)
+            r=requests.get(u,timeout=60,headers={"User-Agent":"Mozilla/5.0"})
+            if r.ok and len(r.content)>50000:
+                with open(dest,"wb") as f:f.write(r.content)
+                return dest
+        except Exception:pass
+    raise RuntimeError("no_arabic_font")
 
-def shape_ar(text):
-    try:
-        return get_display(arabic_reshaper.reshape(text))
-    except Exception:
-        return text
+def shape(t):return get_display(arabic_reshaper.reshape(t))
 
-def clean_text(t):
-    t = (t or "").replace("\\n", " ").replace("\\r", " ")
-    t = re.sub(r"[\U00010000-\U0010ffff]", " ", t)
-    t = re.sub(r"[\*#_`\"\\]+", " ", t)
-    t = re.sub(r"\([^)]*\)", " ", t)
-    t = re.sub(r"المشهد\s*\d+[^:]*:", " ", t)
-    t = re.sub(r"نص على الشاشة\s*:", " ", t)
-    t = re.sub(r"التعليق الصوتي\s*:", " ", t)
-    t = re.sub(r"\s+", " ", t).strip()
-    return t
+def clean(t):
+    t=(t or "").replace("\\n"," ").replace("\\r"," ")
+    t=re.sub(r"[\U00010000-\U0010ffff]"," ",t)
+    t=re.sub(r"[\*#_`\"\\]+"," ",t)
+    t=re.sub(r"\([^)]*\)"," ",t)
+    t=re.sub(r"المشهد\s*\d+[^:]*:"," ",t)
+    t=re.sub(r"نص على الشاشة\s*:"," ",t)
+    t=re.sub(r"التعليق الصوتي\s*:"," ",t)
+    return re.sub(r"\s+"," ",t).strip()
 
-def extract_voiceover(text):
-    t = clean_text(text)
-    return t or "منتج مميز وعملي بسعر رائع، اطلبه الآن من الرابط في الوصف."
+def split_caps(text):
+    t=clean(text)
+    parts=re.split(r"(?<=[.!؟،;])\s+",t)
+    out=[]
+    for seg in parts:
+        w=seg.split()
+        if not w:continue
+        cur=[]
+        for word in w:
+            cur.append(word)
+            if len(cur)>=8 or word.endswith((".","!","?","؟","،",";")):
+                out.append(" ".join(cur));cur=[]
+        if cur:out.append(" ".join(cur))
+    return out or [t]
 
-async def tts_async(text, out_mp3):
-    comm = edge_tts.Communicate(text, VOICE, rate="+8%")
-    await comm.save(out_mp3)
+def tts_seg(text,out):
+    last=None
+    for v in VOICES:
+        for _ in range(3):
+            try:
+                asyncio.run(edge_tts.Communicate(text,v,rate="+6%").save(out))
+                if os.path.exists(out) and os.path.getsize(out)>800:return True
+            except Exception as e:last=str(e);time.sleep(1.2)
+    raise RuntimeError("tts_all_failed:"+str(last))
 
-def get_duration(path):
-    out = subprocess.check_output([
-        "ffprobe", "-v", "error", "-show_entries",
-        "format=duration", "-of", "default=noprint_wrappers=1:nokey=1", path
-    ]).decode().strip()
-    return max(float(out), 2.0)
+def probe(path):
+    o=subprocess.check_output(["ffprobe","-v","error","-show_entries","format=duration","-of","default=noprint_wrappers=1:nokey=1",path]).decode().strip()
+    d=float(o)
+    if d<0.5:raise RuntimeError("dur_small:"+o)
+    return d
 
-def make_pad_wav(out_wav, duration):
-    sr = 44100
-    n = int(sr * duration)
-    t = np.arange(n, dtype=np.float32) / sr
-    chords = [
-        [110.0, 261.63, 329.63, 493.88],
-        [87.31, 220.0, 261.63, 329.63],
-        [130.81, 329.63, 392.0, 493.88],
-        [98.0, 246.94, 293.66, 329.63]
-    ]
-    sig = np.zeros(n, dtype=np.float32)
-    seg_len = max(1, int(sr * 4.0))
-    for i in range(0, n, seg_len):
-        end = min(n, i + seg_len)
-        tt = t[i:end]
-        ch = chords[(i // seg_len) % len(chords)]
-        env = np.minimum(1.0, (tt - tt[0]) / 0.8) * np.minimum(1.0, (tt[-1] - tt) / 0.8) if end - i > 1 else 1.0
-        part = np.zeros(end - i, dtype=np.float32)
-        for f in ch:
-            part += 0.25 * np.sin(2 * np.pi * f * tt) + 0.08 * np.sin(2 * np.pi * f * 2 * tt)
-        sig[i:end] = part * env
-    sig = np.convolve(sig, np.ones(64, dtype=np.float32) / 64.0, mode="same")
-    mx = np.max(np.abs(sig)) or 1.0
-    sig = sig / mx * 0.08
-    fade = min(int(sr * 1.2), n // 4)
-    if fade > 0:
-        sig[:fade] *= np.linspace(0, 1, fade, dtype=np.float32)
-        sig[-fade:] *= np.linspace(1, 0, fade, dtype=np.float32)
-    pcm = (np.clip(sig, -1, 1) * 32767).astype(np.int16)
-    with wave.open(out_wav, "w") as wf:
-        wf.setnchannels(1)
-        wf.setsampwidth(2)
-        wf.setframerate(sr)
-        wf.writeframes(pcm.tobytes())
+# FIX: memory-efficient pad — vectorized, no huge per-segment loops
+def make_pad(dur):
+    sr=44100
+    n=max(int(sr*dur),sr)
+    t=np.arange(n,dtype=np.float32)/sr
+    chords=[[110.0,261.63,329.63,493.88],[87.31,220.0,261.63,329.63],[130.81,329.63,392.0,493.88],[98.0,246.94,293.66,329.63]]
+    seg=int(sr*4)
+    seg_idx=(np.arange(n)//seg).astype(np.int32)
+    chord_idx=seg_idx%len(chords)
+    sig=np.zeros(n,dtype=np.float32)
+    for ci,chord in enumerate(chords):
+        mask=chord_idx==ci
+        if not mask.any():continue
+        tt=t[mask]
+        acc=np.zeros(tt.shape,dtype=np.float32)
+        for f in chord:
+            acc+=0.25*np.sin(2*np.pi*f*tt)+0.05*np.sin(2*np.pi*f*2*tt)
+        sig[mask]=acc
+    # Smooth at segment boundaries (fade in/out)
+    for boundary in range(seg,n,seg):
+        w=min(800,boundary,n-boundary)
+        if w>0:
+            sig[boundary-w:boundary]*=np.linspace(1,0,w,dtype=np.float32)
+            sig[boundary:boundary+w]*=np.linspace(0,1,w,dtype=np.float32)
+    sig=np.convolve(sig,np.ones(64,dtype=np.float32)/64,mode="same")
+    mx=float(np.max(np.abs(sig))) or 1.0
+    sig=sig/mx*0.07
+    pcm=(np.clip(sig,-1,1)*32767).astype(np.int16)
+    out=os.path.join(RUN_DIR,"pad.wav")
+    with wave.open(out,"w") as wf:
+        wf.setnchannels(1);wf.setsampwidth(2);wf.setframerate(sr);wf.writeframes(pcm.tobytes())
+    return out
 
-def get_depth_map(img_bgr, session, input_name, in_h, in_w):
-    try:
-        rgb = cv2.cvtColor(img_bgr, cv2.COLOR_BGR2RGB)
-        resized = cv2.resize(rgb, (in_w, in_h), interpolation=cv2.INTER_AREA)
-        mean = np.array([0.485, 0.456, 0.406], dtype=np.float32)
-        std = np.array([0.229, 0.224, 0.225], dtype=np.float32)
-        inp = (resized.astype(np.float32) / 255.0 - mean) / std
-        inp = np.transpose(inp, (2, 0, 1))[None, ...]
-        out = session.run(None, {input_name: inp})[0]
-        d = np.squeeze(out).astype(np.float32)
-        h, w = img_bgr.shape[:2]
-        d = cv2.resize(d, (w, h), interpolation=cv2.INTER_CUBIC)
-        d = (d - d.min()) / (d.max() - d.min() + 1e-6)
-        return d
-    except Exception:
-        gray = cv2.cvtColor(img_bgr, cv2.COLOR_BGR2GRAY).astype(np.float32)
-        blur = cv2.GaussianBlur(gray, (0, 0), 25)
-        sal = np.abs(gray - blur)
-        sal = cv2.GaussianBlur(sal, (0, 0), 15)
-        return (sal - sal.min()) / (sal.max() - sal.min() + 1e-6)
+try:
+    from rembg import remove as rembg_rm,new_session as rembg_ns
+    _REMBG=None;HAS_REMBG=True
+except Exception as e:
+    HAS_REMBG=False;_REMBG=None;print("REMBG_UNAVAILABLE:",e)
 
-def prepare_asset(img_path, size, session, input_name, in_h, in_w):
-    W, H = size
-    im = cv2.imread(img_path)
-    bh, bw = im.shape[:2]
-    scale = max(W / bw, H / bh) * 1.12
-    nw, nh = int(bw * scale), int(bh * scale)
-    im = cv2.resize(im, (nw, nh), interpolation=cv2.INTER_LANCZOS4)
-    left = max(0, (nw - W) // 2)
-    top = max(0, (nh - H) // 2)
-    im = im[top:top + H, left:left + W]
+def get_rembg():
+    global _REMBG
+    if _REMBG is None:_REMBG=rembg_ns("u2netp")
+    return _REMBG
 
-    depth = get_depth_map(im, session, input_name, in_h, in_w)
-    du8 = (depth * 255).astype(np.uint8)
-    try:
-        t_otsu, _ = cv2.threshold(du8, 0, 255, cv2.THRESH_BINARY + cv2.THRESH_OTSU)
-        thr = float(np.clip(t_otsu / 255.0, 0.30, 0.68))
-    except Exception:
-        thr = float(np.percentile(depth, 50))
-    alpha = np.clip((depth - (thr - 0.10)) / 0.20, 0.0, 1.0)
-    alpha = cv2.GaussianBlur(alpha, (0, 0), 9)
+def isolate_orig(bgr):
+    if not HAS_REMBG:raise RuntimeError("rembg_not_installed")
+    rgb=cv2.cvtColor(bgr,cv2.COLOR_BGR2RGB)
+    out=rembg_rm(Image.fromarray(rgb),session=get_rembg())
+    if isinstance(out,bytes):out=Image.open(io.BytesIO(out))
+    arr=np.array(out)
+    if arr.ndim!=3 or arr.shape[2]!=4:raise RuntimeError("rembg_bad_shape")
+    a=arr[...,3].astype(np.float32)/255.0
+    cov=float((a>0.5).mean())
+    if cov<0.03 or cov>0.97:raise RuntimeError("rembg_bad_coverage:"+str(round(cov,3)))
+    return np.dstack([arr[...,2],arr[...,1],arr[...,0],arr[...,3]])
 
-    ys, xs = np.mgrid[0:H, 0:W].astype(np.float32)
-    cx, cy = W / 2.0, H / 2.0
-    center_weight = np.exp(-(((xs - cx) / (W * 0.48)) ** 2 + ((ys - cy) / (H * 0.48)) ** 2))
-    alpha = np.clip(alpha * (0.55 + 0.45 * center_weight), 0.0, 1.0)
+def resize_fit(bgr,max_w,max_h):
+    h,w=bgr.shape[:2];s=min(max_w/w,max_h/h)
+    if s>=1.0:return bgr
+    return cv2.resize(bgr,(int(w*s),int(h*s)),interpolation=cv2.INTER_LANCZOS4)
 
-    bg = cv2.GaussianBlur(im, (0, 0), 35)
-    vignette = np.clip(1.0 - 0.55 * (((xs - cx) / (W * 0.65)) ** 2 + ((ys - cy) / (H * 0.65)) ** 2), 0.25, 1.0)
-    bg = (bg.astype(np.float32) * vignette[..., None]).astype(np.uint8)
-    bg = cv2.convertScaleAbs(bg, alpha=0.75, beta=-10)
+def prepare_asset(path,W,H):
+    im=cv2.imread(path)
+    if im is None:raise RuntimeError("img_read_fail:"+path)
+    work=resize_fit(im,int(W*0.92),int(H*0.92))
+    fg=isolate_orig(work)
+    bg=cv2.resize(im,(W,H),interpolation=cv2.INTER_LANCZOS4)
+    bg=cv2.GaussianBlur(bg,(0,0),45)
+    bg=cv2.convertScaleAbs(bg,alpha=0.9,beta=10)
+    ys,xs=np.mgrid[0:H,0:W].astype(np.float32)
+    cx,cy=W/2,H/2
+    vig=np.clip(1.0-0.30*(((xs-cx)/(W*0.75))**2+((ys-cy)/(H*0.75))**2),0.45,1.0)
+    bg=(bg.astype(np.float32)*vig[...,None]).astype(np.uint8)
+    canvas=np.zeros((H,W,4),dtype=np.uint8)
+    fh,fw=fg.shape[:2]
+    x0=max(0,(W-fw)//2);y0=max(0,(H-fh)//2)
+    canvas[y0:y0+fh,x0:x0+fw]=fg[:H-y0,:W-x0]
+    return bg,canvas
 
-    fg_rgba = np.dstack([im, (alpha * 255).astype(np.uint8)])
-    return bg, fg_rgba
+def warp_3d(fg,W,H,ax,ay,az,tx,ty,scale):
+    ax=max(-0.08,min(0.08,ax));ay=max(-0.14,min(0.14,ay));az=max(-0.015,min(0.015,az))
+    h,w=fg.shape[:2]
+    pts=np.array([[-w/2,-h/2,0],[w/2,-h/2,0],[w/2,h/2,0],[-w/2,h/2,0]],dtype=np.float32)*scale
+    cx,sx=math.cos(ax),math.sin(ax);cy,sy=math.cos(ay),math.sin(ay);cz,sz=math.cos(az),math.sin(az)
+    R=np.array([[cz,-sz,0],[sz,cz,0],[0,0,1]],dtype=np.float32)@np.array([[cy,0,sy],[0,1,0],[-sy,0,cy]],dtype=np.float32)@np.array([[1,0,0],[0,cx,-sx],[0,sx,cx]],dtype=np.float32)
+    rot=pts@R.T;f=W*1.5;z=rot[:,2]+f*1.2
+    px=f*rot[:,0]/z+W/2+tx;py=f*rot[:,1]/z+H/2+ty
+    dst=np.stack([px,py],axis=1).astype(np.float32)
+    src=np.array([[0,0],[w,0],[w,h],[0,h]],dtype=np.float32)
+    return cv2.warpPerspective(fg,cv2.getPerspectiveTransform(src,dst),(W,H),flags=cv2.INTER_LINEAR,borderMode=cv2.BORDER_CONSTANT,borderValue=(0,0,0,0))
 
-def split_captions(text, max_words=5, max_chars=26):
-    text = clean_text(text)
-    raw = re.split(r"(?<=[.!؟،;])\s+", text)
-    chunks = []
-    for seg in raw:
-        words = seg.split()
-        cur = []
-        for w in words:
-            trial = " ".join(cur + [w])
-            if cur and (len(cur) >= max_words or len(trial) > max_chars):
-                chunks.append(" ".join(cur))
-                cur = [w]
-            else:
-                cur.append(w)
-        if cur:
-            chunks.append(" ".join(cur))
-    return chunks or [text]
-
-def wrap_lines(text, max_chars=22):
-    words = text.split()
-    lines, cur = [], ""
+# FIX: handle single long words by character splitting
+def wrap_by_pixel(text,font,max_w):
+    words=text.split()
+    lines=[];cur=""
+    def text_w(s):
+        bb=font.getbbox(shape(s));return bb[2]-bb[0]
     for w in words:
-        trial = (cur + " " + w).strip()
-        if len(trial) <= max_chars:
-            cur = trial
-        else:
-            if cur:
-                lines.append(cur)
-            cur = w
-    if cur:
-        lines.append(cur)
-    if len(lines) > 2:
-        lines = [lines[0], " ".join(lines[1:])]
-    return lines
+        trial=(cur+" "+w).strip()
+        if text_w(trial)<=max_w:
+            cur=trial;continue
+        if cur:
+            lines.append(cur);cur=""
+        if text_w(w)<=max_w:
+            cur=w;continue
+        # word itself too wide -> split by characters
+        chunk=""
+        for ch in w:
+            trial2=chunk+ch
+            if text_w(trial2)<=max_w:
+                chunk=trial2
+            else:
+                if chunk:lines.append(chunk)
+                chunk=ch
+        if chunk:cur=chunk
+    if cur:lines.append(cur)
+    return lines or [text]
 
-def render_caption_img(text, size, font):
-    W, H = size
-    im = Image.new("RGBA", (W, H), (0, 0, 0, 0))
-    draw = ImageDraw.Draw(im)
-    max_chars = 32 if W >= H else 22
-    lines = wrap_lines(text, max_chars)
-    shaped = [shape_ar(l) for l in lines]
-    fs = font.size
-    line_h = fs + 14
-    box_h = len(shaped) * line_h + 36
-    box_w = 0
-    for sl in shaped:
-        bb = draw.textbbox((0, 0), sl, font=font)
-        box_w = max(box_w, bb[2] - bb[0])
-    box_w = min(W - 60, box_w + 64)
-    x0 = (W - box_w) // 2
-    y_bottom = H - (60 if W >= H else 190)
-    y0 = y_bottom - box_h
-    draw.rounded_rectangle([x0, y0, x0 + box_w, y0 + box_h], radius=18, fill=(10, 15, 28, 210), outline=(255, 255, 255, 45), width=2)
-    y = y0 + 16
-    for sl in shaped:
-        bb = draw.textbbox((0, 0), sl, font=font)
-        tw = bb[2] - bb[0]
-        draw.text(((W - tw) // 2, y), sl, font=font, fill=(255, 255, 255, 255))
-        y += line_h
-    return im
+# FIX: fallback never overflows; split lines if too many
+def render_cap(text,W,H,fp):
+    text=clean(text)
+    if not text:return np.zeros((H,W,4),dtype=np.uint8)
+    max_w=int(W*0.86);box_max_h=int(H*0.30)
+    chosen=None
+    for fs in range(48,13,-2):
+        font=ImageFont.truetype(fp,fs)
+        lines=wrap_by_pixel(text,font,max_w)
+        line_h=fs+14;box_h=len(lines)*line_h+34
+        if box_h<=box_max_h and len(lines)<=6:
+            chosen=(fs,lines,line_h,box_h);break
+    if chosen is None:
+        # last resort: smallest font, then truncate lines to fit box height
+        fs=14
+        font=ImageFont.truetype(fp,fs)
+        lines=wrap_by_pixel(text,font,max_w)
+        line_h=fs+10;box_h=len(lines)*line_h+30
+        # keep only what fits (still shows as much as possible)
+        while box_h>box_max_h and len(lines)>1:
+            lines=lines[:-1]
+            box_h=len(lines)*line_h+30
+        chosen=(fs,lines,line_h,box_h)
+    fs,lines,line_h,box_h=chosen
+    font=ImageFont.truetype(fp,fs)
+    shaped=[shape(l) for l in lines]
+    pil=Image.new("RGBA",(W,H),(0,0,0,0));draw=ImageDraw.Draw(pil)
+    mw=0
+    for s in shaped:
+        bb=draw.textbbox((0,0),s,font=font);mw=max(mw,bb[2]-bb[0])
+    bw=min(W-40,mw+64);x0=(W-bw)//2
+    yb=H-(50 if W>=H else 170);y0=max(20,yb-box_h)
+    draw.rounded_rectangle([x0,y0,x0+bw,y0+box_h],radius=18,fill=(12,18,30,220),outline=(255,255,255,70),width=2)
+    y=y0+16
+    for s in shaped:
+        bb=draw.textbbox((0,0),s,font=font);tw=bb[2]-bb[0]
+        draw.text(((W-tw)//2,y),s,font=font,fill=(255,255,255,255));y+=line_h
+    a=np.array(pil)
+    return np.dstack([a[...,2],a[...,1],a[...,0],a[...,3]])
 
-def warp_fg_3d(fg_rgba, ax, ay, az, tx, ty, scale, out_size):
-    H, W = out_size
-    h, w = fg_rgba.shape[:2]
-    pts3d = np.array([[-w/2, -h/2, 0], [w/2, -h/2, 0], [w/2, h/2, 0], [-w/2, h/2, 0]], dtype=np.float32) * scale
-    cx, sx = math.cos(ax), math.sin(ax)
-    cy, sy = math.cos(ay), math.sin(ay)
-    cz, sz = math.cos(az), math.sin(az)
-    Rx = np.array([[1,0,0],[0,cx,-sx],[0,sx,cx]], dtype=np.float32)
-    Ry = np.array([[cy,0,sy],[0,1,0],[-sy,0,cy]], dtype=np.float32)
-    Rz = np.array([[cz,-sz,0],[sz,cz,0],[0,0,1]], dtype=np.float32)
-    R = Rz @ Ry @ Rx
-    rot = pts3d @ R.T
-    f = W * 1.45
-    z_cam = rot[:, 2] + f * 1.15
-    proj_x = f * rot[:, 0] / z_cam + W / 2 + tx
-    proj_y = f * rot[:, 1] / z_cam + H / 2 + ty
-    dst = np.stack([proj_x, proj_y], axis=1).astype(np.float32)
-    src = np.array([[0,0],[w,0],[w,h],[0,h]], dtype=np.float32)
-    M = cv2.getPerspectiveTransform(src, dst)
-    return cv2.warpPerspective(fg_rgba, M, (W, H), flags=cv2.INTER_LINEAR, borderMode=cv2.BORDER_CONSTANT, borderValue=(0,0,0,0))
+def comp_frame(bg,fg,cap,t,sidx,ca,W,H):
+    bs=1.08+0.03*math.sin(t*0.7+sidx)
+    btx=-20*math.sin(t*0.6+sidx*0.7);bty=12*math.cos(t*0.5+sidx)
+    M=np.float32([[bs,0,(1-bs)*W/2+btx],[0,bs,(1-bs)*H/2+bty]])
+    b=cv2.warpAffine(bg,M,(W,H),borderMode=cv2.BORDER_REFLECT)
+    ay=0.10*math.sin(t*1.0+sidx*1.2);ax=0.04*math.cos(t*0.85+sidx*0.6);az=0.012*math.sin(t*1.3+sidx)
+    tx=16*math.cos(t*0.8+sidx);ty=12*math.sin(t*0.95+sidx*0.7)
+    fw=warp_3d(fg,W,H,ax,ay,az,tx,ty,0.96)
+    fa=fw[...,3].astype(np.float32)/255.0
+    frgb=fw[...,:3].astype(np.float32)
+    gx,gy=np.meshgrid(np.linspace(-1,1,W,dtype=np.float32),np.linspace(-1,1,H,dtype=np.float32))
+    sp=((t*0.35)%2.0)-1.0
+    sweep=np.clip(1.0-np.abs(gx*0.8+gy*0.3-sp),0.0,1.0)
+    frgb=np.clip(frgb+(sweep*fa*28.0)[...,None],0,255)
+    sh=cv2.GaussianBlur(fa,(0,0),26)*0.45
+    sh=np.roll(np.roll(sh,22,axis=1),28,axis=0)
+    out=b.astype(np.float32)*(1.0-(sh*0.7)[...,None])
+    out=out*(1.0-fa[...,None])+frgb*fa[...,None]
+    if cap is not None and ca>0.01:
+        ca_=(cap[...,3].astype(np.float32)/255.0)*ca
+        out=out*(1.0-ca_[...,None])+cap[...,:3].astype(np.float32)*ca_[...,None]
+    return np.clip(out,0,255).astype(np.uint8)
 
-def build_video(images, script_text, out_mp4, size, session, input_name, in_h, in_w):
-    prepare_font()
-    W, H = size
-    voice_text = extract_voiceover(script_text)
-    audio_mp3 = f"work/{os.path.basename(out_mp4)}_voice.mp3"
-    asyncio.run(tts_async(voice_text, audio_mp3))
-    total_dur = get_duration(audio_mp3)
-    pad_wav = f"work/{os.path.basename(out_mp4)}_pad.wav"
-    make_pad_wav(pad_wav, total_dur)
+def dl_image(url,dest):
+    r=requests.get(url,timeout=60,headers={"User-Agent":"Mozilla/5.0"},stream=True)
+    if r.status_code!=200:raise RuntimeError("img_http_%d"%r.status_code)
+    ct=r.headers.get("Content-Type","").lower()
+    if "image" not in ct:raise RuntimeError("not_image_ct:"+ct)
+    content=r.content
+    if len(content)<2000:raise RuntimeError("img_too_small")
+    if len(content)>20000000:raise RuntimeError("img_too_large")
+    if content[:2]==b"\xff\xd8" or content[:8]==b"\x89PNG\r\n\x1a\n" or (content[:4]==b"RIFF" and content[8:12]==b"WEBP"):
+        with open(dest,"wb") as f:f.write(content);return
+    raise RuntimeError("unknown_magic")
 
-    assets = []
-    for p in images:
-        assets.append(prepare_asset(p, size, session, input_name, in_h, in_w))
+def sha256_file(p):
+    h=hashlib.sha256()
+    with open(p,"rb") as f:
+        for ch in iter(lambda:f.read(65536),b""):h.update(ch)
+    return h.hexdigest()
 
-    font_size = 42 if W >= H else 46
-    font = ImageFont.truetype(FONT_PATH, font_size)
-    cap_texts = split_captions(voice_text, 5, 32 if W >= H else 22)
-    cap_imgs = [render_caption_img(t, size, font) for t in cap_texts]
-    cap_arrs = [np.array(im) for im in cap_imgs]
+# FIX: no fallback to video duration for missing audio info; use median brightness
+def verify_video(path,exp_w,exp_h,min_d):
+    if not os.path.exists(path):raise RuntimeError("missing:"+path)
+    if os.path.getsize(path)<200000:raise RuntimeError("too_small:"+path)
+    info=json.loads(subprocess.check_output(["ffprobe","-v","error","-print_format","json","-show_format","-show_streams",path]).decode())
+    dur=float(info["format"]["duration"])
+    v=[s for s in info["streams"] if s["codec_type"]=="video"]
+    a=[s for s in info["streams"] if s["codec_type"]=="audio"]
+    if not v:raise RuntimeError("no_video:"+path)
+    if not a:raise RuntimeError("no_audio:"+path)
+    if v[0]["width"]!=exp_w or v[0]["height"]!=exp_h:raise RuntimeError("bad_res:%dx%d vs %dx%d"%(v[0]["width"],v[0]["height"],exp_w,exp_h))
+    if dur<min_d:raise RuntimeError("too_short:%.2f"%dur)
+    # audio duration: use stream duration, else probe separate, else fail (no silent fallback)
+    adur_raw=a[0].get("duration")
+    if adur_raw is not None:
+        adur=float(adur_raw)
+    else:
+        try:
+            o2=subprocess.check_output(["ffprobe","-v","error","-select_streams","a:0","-show_entries","stream=duration","-of","default=noprint_wrappers=1:nokey=1",path]).decode().strip()
+            adur=float(o2) if o2 else None
+        except Exception:adur=None
+    if adur is None:raise RuntimeError("audio_duration_unknown:"+path)
+    if abs(adur-dur)>1.5:raise RuntimeError("av_desync:audio=%.2f video=%.2f"%(adur,dur))
+    cap=cv2.VideoCapture(path);n=int(cap.get(cv2.CAP_PROP_FRAME_COUNT))or 0
+    samples=min(30,max(10,n//25)) if n>0 else 10;step=max(1,n//samples) if n>0 else 1
+    means=[];idx=0
+    while True:
+        ok,fr=cap.read()
+        if not ok:break
+        if idx%step==0:means.append(float(fr.mean()))
+        idx+=1
+    cap.release()
+    if not means:raise RuntimeError("no_frames")
+    # FIX: brightness thresholds — allow dark scenes; reject only truly black/white
+    if max(means)<5:raise RuntimeError("all_black:max=%.1f"%max(means))
+    if min(means)>252:raise RuntimeError("all_white:min=%.1f"%min(means))
+    black_count=sum(1 for m in means if m<3)
+    if black_count>len(means)//2:raise RuntimeError("majority_black:%d/%d"%(black_count,len(means)))
+    return {"ok":True,"duration_s":round(dur,2),"width":v[0]["width"],"height":v[0]["height"],"has_audio":True,"frames_sampled":len(means),"sha256":sha256_file(path),"process_id":PROCESS_ID,"audio_dur_s":round(adur,2),"mean_min":round(min(means),1),"mean_max":round(max(means),1)}
 
-    num_scenes = max(4, min(12, math.ceil(total_dur / 4.5)))
-    seg_dur = total_dur / num_scenes
-    fps = 25
-    total_frames = int(total_dur * fps)
-
-    frame_dir = f"work/{os.path.basename(out_mp4)}_frames"
-    os.makedirs(frame_dir, exist_ok=True)
-
-    sweep_x = np.linspace(-1, 1, W, dtype=np.float32)
-    sweep_y = np.linspace(-1, 1, H, dtype=np.float32)
-    gx, gy = np.meshgrid(sweep_x, sweep_y)
-    sweep_base = np.clip(1.0 - np.abs(gx * 0.8 + gy * 0.3), 0.0, 1.0)
-
-    for fidx in range(total_frames):
-        t = fidx / fps
-        sidx = min(num_scenes - 1, int(t / seg_dur))
-        t_local = t - sidx * seg_dur
-        bg_img, fg_rgba = assets[sidx % len(assets)]
-
-        bg_scale = 1.12 + 0.03 * math.sin(t_local * 0.8 + sidx)
-        bg_tx = -25 * math.sin(t_local * 0.6 + sidx * 0.7)
-        bg_ty = 15 * math.cos(t_local * 0.5 + sidx)
-        M_bg = np.float32([[bg_scale, 0, (1 - bg_scale) * W / 2 + bg_tx],
-                           [0, bg_scale, (1 - bg_scale) * H / 2 + bg_ty]])
-        bg = cv2.warpAffine(bg_img, M_bg, (W, H), borderMode=cv2.BORDER_REFLECT)
-
-        ay = 0.13 * math.sin(t_local * 1.1 + sidx * 1.3)
-        ax = 0.05 * math.cos(t_local * 0.9 + sidx * 0.5)
-        az = 0.02 * math.sin(t_local * 1.4 + sidx)
-        tx = 24 * math.cos(t_local * 0.85 + sidx)
-        ty = 16 * math.sin(t_local * 1.0 + sidx * 0.6)
-        fg_warp = warp_fg_3d(fg_rgba, ax, ay, az, tx, ty, 0.95, (W, H))
-        fg_a = fg_warp[..., 3:4].astype(np.float32) / 255.0
-        fg_rgb = fg_warp[..., :3].astype(np.float32)
-
-        sweep_pos = ((t * 0.35) % 2.0) - 1.0
-        sweep = np.clip(1.0 - np.abs(gx * 0.8 + gy * 0.3 - sweep_pos), 0.0, 1.0) * sweep_base
-        fg_rgb = np.clip(fg_rgb + sweep[..., None] * fg_a * 38.0, 0, 255)
-
-        shadow_a = cv2.GaussianBlur(fg_a[..., 0], (0, 0), 28) * 0.5
-        shadow_a = np.roll(np.roll(shadow_a, 24, axis=1), 30, axis=0)
-
-        out = bg.astype(np.float32) * (1.0 - shadow_a[..., None] * 0.75)
-        out = out * (1.0 - fg_a) + fg_rgb * fg_a
-
-        n_caps = max(1, len(cap_arrs))
-        cidx = min(n_caps - 1, int(t / total_dur * n_caps))
-        c_start = cidx * (total_dur / n_caps)
-        c_end = (cidx + 1) * (total_dur / n_caps)
-        fade = 1.0
-        if t - c_start < 0.18:
-            fade = (t - c_start) / 0.18
-        elif c_end - t < 0.18:
-            fade = (c_end - t) / 0.18
-        cap = cap_arrs[cidx].astype(np.float32)
-        cap_a = (cap[..., 3:4] / 255.0) * fade
-        out = out * (1.0 - cap_a) + cap[..., :3] * cap_a
-
-        frame_path = os.path.join(frame_dir, f"frame_{fidx:05d}.png")
-        Image.fromarray(np.clip(out, 0, 255).astype(np.uint8)).save(frame_path, compress_level=1)
-
-    cmd = [
-        "ffmpeg", "-y",
-        "-framerate", str(fps), "-i", os.path.join(frame_dir, "frame_%05d.png"),
-        "-i", audio_mp3, "-i", pad_wav,
-        "-filter_complex", "[1:a]volume=1.0[v];[2:a]volume=0.12[p];[v][p]amix=inputs=2:duration=first[a]",
-        "-map", "0:v", "-map", "[a]",
-        "-c:v", "libx264", "-preset", "veryfast", "-crf", "21", "-pix_fmt", "yuv420p",
-        "-c:a", "aac", "-b:a", "192k", "-shortest", out_mp4
-    ]
-    subprocess.run(cmd, check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-
-def load_depth_session():
-    try:
-        if not os.path.exists(MODEL_PATH):
-            download_file(MODEL_URL, MODEL_PATH)
-        sess = ort.InferenceSession(MODEL_PATH, providers=["CPUExecutionProvider"])
-        meta = sess.get_inputs()[0]
-        name = meta.name
-        sh = meta.shape
-        in_h = sh[2] if len(sh) > 3 and isinstance(sh[2], int) else 392
-        in_w = sh[3] if len(sh) > 3 and isinstance(sh[3], int) else 392
-        return sess, name, in_h, in_w
-    except Exception as e:
-        print("Depth model fallback:", e)
-        return None, "", 392, 392
+def build(paths,script,out_mp4,W,H,fp):
+    assets=[prepare_asset(p,W,H) for p in paths]
+    caps=split_caps(script)
+    seg_dir=os.path.join(RUN_DIR,os.path.basename(out_mp4)+"_segs")
+    if os.path.exists(seg_dir):shutil.rmtree(seg_dir)
+    os.makedirs(seg_dir,exist_ok=True)
+    seg_vids=[];seg_auds=[];total_audio=0.0;total_frames=0
+    for i,cap in enumerate(caps):
+        seg_mp3=os.path.join(seg_dir,"s_%03d.mp3"%i)
+        tts_seg(cap,seg_mp3)
+        d=probe(seg_mp3)
+        seg_auds.append(seg_mp3);total_audio+=d
+        # exact per-segment frame count from audio
+        n_frames=max(int(round(d*FPS)),8)
+        total_frames+=n_frames
+        seg_sil=os.path.join(seg_dir,"s_%03d.mp4"%i)
+        wr=cv2.VideoWriter(seg_sil,cv2.VideoWriter_fourcc(*"mp4v"),FPS,(W,H))
+        if not wr.isOpened():raise RuntimeError("writer_open_fail")
+        cap_bgra=render_cap(cap,W,H,fp)
+        bg,fg=assets[i%len(assets)]
+        for fidx in range(n_frames):
+            t=fidx/FPS;ca=1.0
+            if t<0.15:ca=t/0.15
+            elif d-t<0.15:ca=max(0.0,(d-t)/0.15)
+            wr.write(comp_frame(bg,fg,cap_bgra,t,i,ca,W,H))
+        wr.release()
+        seg_vids.append(seg_sil)
+    # unified re-encode concat to normalize timebase/codec
+    inputs=[]
+    for c in seg_vids:inputs+=["-i",c]
+    vfilter="".join("[%d:v]"%i for i in range(len(seg_vids)))+"concat=n=%d:v=1:a=0[v]"%len(seg_vids)
+    silent=os.path.join(seg_dir,"silent.mp4")
+    r=subprocess.run(["ffmpeg","-y"]+inputs+["-filter_complex",vfilter,"-map","[v]","-c:v","libx264","-preset","veryfast","-crf","21","-pix_fmt","yuv420p","-r",str(FPS),silent],stdout=subprocess.PIPE,stderr=subprocess.PIPE)
+    if r.returncode!=0:raise RuntimeError("ffmpeg_concat:"+r.stderr.decode()[-600:])
+    # probe actual silent duration — use it as authoritative video duration
+    silent_dur=probe(silent)
+    # audio concat
+    alist=os.path.join(seg_dir,"a.txt")
+    with open(alist,"w") as f:
+        for a in seg_auds:f.write("file '%s'\n"%os.path.abspath(a))
+    voice=os.path.join(seg_dir,"voice.mp3")
+    r=subprocess.run(["ffmpeg","-y","-f","concat","-safe","0","-i",alist,"-c:a","libmp3lame","-b:a","192k",voice],stdout=subprocess.PIPE,stderr=subprocess.PIPE)
+    if r.returncode!=0:raise RuntimeError("ffmpeg_audio:"+r.stderr.decode()[-400:])
+    pad=make_pad(silent_dur)
+    # FIX: use -t silent_dur to force exact cut and prevent drift
+    r=subprocess.run(["ffmpeg","-y","-i",silent,"-i",voice,"-i",pad,"-filter_complex","[1:a]volume=1.0[v];[2:a]volume=0.10[p];[v][p]amix=inputs=2:duration=first[a]","-map","0:v","-map","[a]","-c:v","libx264","-preset","veryfast","-crf","21","-pix_fmt","yuv420p","-c:a","aac","-b:a","192k","-t",f"{silent_dur:.3f}",out_mp4],stdout=subprocess.PIPE,stderr=subprocess.PIPE)
+    if r.returncode!=0:raise RuntimeError("ffmpeg_mux:"+r.stderr.decode()[-600:])
 
 def main():
-    prepare_font()
-    sess, in_name, in_h, in_w = load_depth_session()
-    res = requests.get(WORKER_URL, timeout=30)
-    res.raise_for_status()
-    products = res.json()
-    if not isinstance(products, list) or not products:
-        print("No products found")
-        return
-    prod = None
-    for p in products:
-        if p.get("status") == "scripted":
-            prod = p
-            break
-    if not prod:
-        print("No scripted product found.")
-        return
+    fp=resolve_font()
+    print("PROCESS_ID:",PROCESS_ID)
+    claim=wget_json("/api/next-for-video","POST",{"process_id":PROCESS_ID})
+    prod=claim["product"];pid=prod["product_id"]
+    print("CLAIMED:",pid,prod["title"][:60])
+    try:
+        extra={};extra_s=prod.get("extra_json") or "{}"
+        try:extra=json.loads(extra_s)
+        except Exception as e:raise RuntimeError("extra_bad_json:"+str(e))
+        ai=extra.get("ai") or {}
+        long_s=ai.get("video_script") or prod.get("title") or "منتج رائع"
+        short_s=ai.get("short_script") or long_s
+        imgs=[];imgs_s=prod.get("images") or "[]"
+        try:imgs=json.loads(imgs_s)
+        except Exception as e:raise RuntimeError("images_bad_json:"+str(e))
+        if not isinstance(imgs,list) or not imgs:raise RuntimeError("no_images")
+        paths=[]
+        for i,u in enumerate(imgs[:8]):
+            pth=os.path.join(RUN_DIR,"img_%d.bin"%i)
+            try:dl_image(u,pth);paths.append(pth)
+            except Exception as e:print("IMG_FAIL",u[:80],str(e)[:80])
+        if not paths:raise RuntimeError("all_images_failed")
+        build(paths,long_s,"long_video.mp4",1280,720,fp)
+        ql=verify_video("long_video.mp4",1280,720,10)
+        build(paths,short_s,"short_video.mp4",720,1280,fp)
+        qs=verify_video("short_video.mp4",720,1280,8)
+        qa={"long_video":ql,"short_video":qs,"process_id":PROCESS_ID}
+        wget_json("/api/mark-video-ready","POST",{"product_id":pid,"process_id":PROCESS_ID,"qa":qa})
+        with open("work/result_info.json","w",encoding="utf-8") as f:
+            json.dump({"product_id":pid,"title":prod.get("title"),"ai":ai,"qa":qa,"process_id":PROCESS_ID},f,ensure_ascii=False,indent=2)
+        print("PIPELINE_OK:",pid)
+    except Exception as e:
+        print("PIPELINE_FAIL:",str(e))
+        try:wget_json("/api/mark-failed","POST",{"product_id":pid,"reason":str(e)[:400],"terminal":False})
+        except Exception as ee:print("mark_failed_also_failed:",str(ee))
+        raise
 
-    extra = json.loads(prod.get("extra_json") or "{}")
-    ai = extra.get("ai") or {}
-    long_text = ai.get("video_script") or prod.get("title") or "منتج رائع"
-    short_text = ai.get("short_script") or long_text
-
-    imgs_raw = json.loads(prod.get("images") or "[]")
-    img_paths = []
-    for i, u in enumerate(imgs_raw[:8]):
-        pth = f"work/img_{i}.jpg"
-        try:
-            download_file(u, pth)
-            img_paths.append(pth)
-        except Exception as e:
-            print("Image fail:", u, e)
-    if not img_paths:
-        print("No images downloaded")
-        return
-
-    build_video(img_paths, long_text, "long_video.mp4", (1280, 720), sess, in_name, in_h, in_w)
-    build_video(img_paths, short_text, "short_video.mp4", (720, 1280), sess, in_name, in_h, in_w)
-
-    with open("work/result_info.json", "w", encoding="utf-8") as f:
-        json.dump({
-            "product_id": prod.get("product_id"),
-            "title": prod.get("title"),
-            "long_video": "long_video.mp4",
-            "short_video": "short_video.mp4",
-            "style": "AI 2.5D depth parallax + 3D camera"
-        }, f, ensure_ascii=False, indent=2)
-    print("DONE FINAL 2.5D")
-
-if __name__ == "__main__":
-    main()
+if __name__=="__main__":main()
