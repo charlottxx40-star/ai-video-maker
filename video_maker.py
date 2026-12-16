@@ -1,6 +1,7 @@
 import os
 import re
 import json
+import math
 import asyncio
 import subprocess
 import requests
@@ -33,22 +34,37 @@ def shape_ar(text):
         return text
 
 def clean_text(t):
-    t = re.sub(r"\([^)]*\)", " ", t or "")
+    t = (t or "").replace("\\n", "\n").replace("\\r", "\n")
+    t = re.sub(r"[\U00010000-\U0010ffff]", "", t)
     t = re.sub(r"[\*#_`]+", " ", t)
-    t = re.sub(r"\s+", " ", t)
+    t = t.replace('"', "").replace("\\", "")
     return t.strip()
 
-def make_card(text, out_path, size=(1280, 720), font_size=48, bg=(15, 23, 42)):
-    img = Image.new("RGB", size, bg)
-    draw = ImageDraw.Draw(img)
-    font = ImageFont.truetype(FONT_PATH, font_size)
-    shaped = shape_ar(text)
-    bbox = draw.textbbox((0, 0), shaped, font=font)
-    w, h = bbox[2] - bbox[0], bbox[3] - bbox[1]
-    x = (size[0] - w) // 2
-    y = (size[1] - h) // 2
-    draw.text((x, y), shaped, font=font, fill=(226, 232, 240))
-    img.save(out_path)
+def extract_voiceover(text):
+    text = clean_text(text)
+    parts = re.findall(r"التعليق الصوتي\s*:\s*([^\n]+)", text)
+    if parts:
+        vo = " ".join(parts)
+    else:
+        vo = re.sub(r"المشهد\s*\d+[^:]*:\s*", " ", text)
+        vo = re.sub(r"نص على الشاشة\s*:\s*[^\n]+", " ", vo)
+    vo = re.sub(r"\([^)]*\)", " ", vo)
+    vo = re.sub(r"\s+", " ", vo).strip()
+    return vo or "منتج مميز وعملي بسعر رائع، اطلبه الآن من الرابط في الوصف."
+
+def split_chunks(text, n):
+    words = text.split()
+    if not words:
+        return [""] * n
+    if n <= 1:
+        return [text]
+    size = max(1, math.ceil(len(words) / n))
+    chunks = []
+    for i in range(0, len(words), size):
+        chunks.append(" ".join(words[i:i + size]))
+    while len(chunks) < n:
+        chunks.append(chunks[-1] if chunks else "")
+    return chunks[:n]
 
 async def tts_async(text, out_mp3):
     comm = edge_tts.Communicate(text, VOICE)
@@ -61,50 +77,117 @@ def get_duration(path):
     ]).decode().strip()
     return max(float(out), 2.0)
 
+def wrap_text(text, max_chars=36):
+    words = text.split()
+    lines, cur = [], ""
+    for w in words:
+        if len(cur) + len(w) + 1 <= max_chars:
+            cur = (cur + " " + w).strip()
+        else:
+            if cur:
+                lines.append(cur)
+            cur = w
+    if cur:
+        lines.append(cur)
+    return lines[:3]
+
+def compose_image(img_path, caption, size, out_path):
+    w, h = size
+    base = Image.open(img_path).convert("RGB")
+    bw, bh = base.size
+    scale = max(w / bw, h / bh)
+    nw, nh = int(bw * scale), int(bh * scale)
+    base = base.resize((nw, nh), Image.LANCZOS)
+    left = (nw - w) // 2
+    top = (nh - h) // 2
+    base = base.crop((left, top, left + w, top + h))
+
+    if not caption:
+        base.save(out_path)
+        return
+
+    overlay = Image.new("RGBA", (w, h), (0, 0, 0, 0))
+    draw = ImageDraw.Draw(overlay)
+    font_size = int(w * 0.042) if w >= h else int(w * 0.055)
+    font_size = max(28, min(font_size, 50))
+    font = ImageFont.truetype(FONT_PATH, font_size)
+
+    lines = wrap_text(caption, 36 if w >= h else 24)
+    shaped = [shape_ar(l) for l in lines]
+    line_h = font_size + 14
+    total_h = len(shaped) * line_h + 28
+    margin = int(w * 0.05)
+    bar_y = h - total_h - int(h * 0.07)
+
+    draw.rounded_rectangle(
+        [margin, bar_y, w - margin, bar_y + total_h],
+        radius=20,
+        fill=(15, 23, 42, 205)
+    )
+    y = bar_y + 14
+    for sl in shaped:
+        bbox = draw.textbbox((0, 0), sl, font=font)
+        tw = bbox[2] - bbox[0]
+        x = (w - tw) // 2
+        draw.text((x, y), sl, font=font, fill=(255, 255, 255, 255))
+        y += line_h
+
+    comp = Image.alpha_composite(base.convert("RGBA"), overlay).convert("RGB")
+    comp.save(out_path)
+
 def make_zoom_clip(img_path, dur, size, out_path, zoom_in=True):
     w, h = size
-    frames = int(dur * 25)
+    fps = 25
+    frames = max(int(dur * fps), 25)
     if zoom_in:
-        z = "min(zoom+0.0012,1.18)"
+        z = "min(zoom+0.0010,1.14)"
     else:
-        z = "if(lte(zoom,1.0),1.18,max(1.0,zoom-0.0012))"
+        z = "if(lte(zoom,1.0),1.14,max(1.0,zoom-0.0010))"
     vf = (
         f"scale={w}:{h}:force_original_aspect_ratio=increase,"
         f"crop={w}:{h},"
         f"zoompan=z='{z}':x='iw/2-(iw/zoom/2)':y='ih/2-(ih/zoom/2)':"
-        f"d={frames}:s={w}x{h}:fps=25,format=yuv420p"
+        f"d={frames}:s={w}x{h}:fps={fps},format=yuv420p"
     )
     cmd = [
         "ffmpeg", "-y", "-loop", "1", "-i", img_path,
-        "-t", str(dur), "-vf", vf,
-        "-c:v", "libx264", "-preset", "veryfast", "-crf", "23", out_path
+        "-t", f"{dur:.2f}", "-vf", vf,
+        "-c:v", "libx264", "-preset", "veryfast", "-crf", "22", out_path
     ]
     subprocess.run(cmd, check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
 
-def build_video(images, script_text, out_mp4, size, card_path, music_volume=0):
+def build_video(images, script_text, out_mp4, size):
     prepare_font()
-    audio_mp3 = "work/voice.mp3"
-    asyncio.run(tts_async(script_text, audio_mp3))
+    voice_text = extract_voiceover(script_text)
+    audio_mp3 = f"work/{os.path.basename(out_mp4)}_voice.mp3"
+    asyncio.run(tts_async(voice_text, audio_mp3))
     total_dur = get_duration(audio_mp3)
-    make_card(script_text[:120], card_path, size=size, font_size=44)
-    use_imgs = [card_path] + images[:6]
-    if len(use_imgs) < 3:
-        use_imgs = use_imgs + [card_path] * (3 - len(use_imgs))
-    seg_dur = total_dur / len(use_imgs)
+
+    num_scenes = max(4, min(18, math.ceil(total_dur / 4.5)))
+    captions = split_chunks(voice_text, num_scenes)
+    seg_dur = total_dur / num_scenes
+
     clips = []
-    for i, im in enumerate(use_imgs):
-        clip = f"work/clip_{os.path.basename(out_mp4)}_{i}.mp4"
-        make_zoom_clip(im, seg_dur, size, clip, zoom_in=(i % 2 == 0))
+    for i in range(num_scenes):
+        img_src = images[i % len(images)]
+        caption = captions[i] if i < len(captions) else ""
+        comp_img = f"work/{os.path.basename(out_mp4)}_frame_{i}.jpg"
+        compose_image(img_src, caption, size, comp_img)
+        clip = f"work/{os.path.basename(out_mp4)}_clip_{i}.mp4"
+        make_zoom_clip(comp_img, seg_dur, size, clip, zoom_in=(i % 2 == 0))
         clips.append(clip)
-    list_file = f"work/list_{os.path.basename(out_mp4)}.txt"
+
+    list_file = f"work/{os.path.basename(out_mp4)}_list.txt"
     with open(list_file, "w") as f:
         for c in clips:
             f.write(f"file '{os.path.abspath(c)}'\n")
-    silent = f"work/silent_{os.path.basename(out_mp4)}.mp4"
+
+    silent = f"work/{os.path.basename(out_mp4)}_silent.mp4"
     subprocess.run([
         "ffmpeg", "-y", "-f", "concat", "-safe", "0", "-i", list_file,
         "-c", "copy", silent
     ], check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+
     subprocess.run([
         "ffmpeg", "-y", "-i", silent, "-i", audio_mp3,
         "-c:v", "copy", "-c:a", "aac", "-b:a", "192k", "-shortest", out_mp4
@@ -118,6 +201,7 @@ def main():
     if not isinstance(products, list) or not products:
         print("No products found")
         return
+
     prod = None
     for p in products:
         if p.get("status") == "scripted":
@@ -126,22 +210,29 @@ def main():
     if not prod:
         print("No scripted product found. Run /api/ai-now first.")
         return
+
     extra = json.loads(prod.get("extra_json") or "{}")
     ai = extra.get("ai") or {}
-    long_text = clean_text(ai.get("video_script") or prod.get("title") or "منتج رائع")
-    short_text = clean_text(ai.get("short_script") or long_text[:200])
+    long_text = ai.get("video_script") or prod.get("title") or "منتج رائع"
+    short_text = ai.get("short_script") or long_text
+
     imgs_raw = json.loads(prod.get("images") or "[]")
     img_paths = []
-    for i, u in enumerate(imgs_raw[:6]):
-        ext = ".jpg"
-        pth = f"work/img_{i}{ext}"
+    for i, u in enumerate(imgs_raw[:8]):
+        pth = f"work/img_{i}.jpg"
         try:
             download_file(u, pth)
             img_paths.append(pth)
         except Exception as e:
             print("Image fail:", u, e)
-    build_video(img_paths, long_text, "long_video.mp4", (1280, 720), "work/card_long.jpg")
-    build_video(img_paths, short_text, "short_video.mp4", (720, 1280), "work/card_short.jpg")
+
+    if not img_paths:
+        print("No images downloaded")
+        return
+
+    build_video(img_paths, long_text, "long_video.mp4", (1280, 720))
+    build_video(img_paths, short_text, "short_video.mp4", (720, 1280))
+
     with open("work/result_info.json", "w", encoding="utf-8") as f:
         json.dump({
             "product_id": prod.get("product_id"),
