@@ -1,0 +1,26 @@
+name: AI Video Maker
+on:
+  workflow_dispatch:
+jobs:
+  render:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install ffmpeg
+        run: sudo apt-get update && sudo apt-get install -y ffmpeg
+      - name: Setup Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - name: Install libraries
+        run: pip install requests edge-tts pillow arabic-reshaper python-bidi
+      - name: Run video maker
+        run: python video_maker.py
+      - name: Upload videos
+        uses: actions/upload-artifact@v4
+        with:
+          name: ai-videos
+          path: |
+            long_video.mp4
+            short_video.mp4
+            work/result_info.json
