@@ -18,7 +18,7 @@ jobs:
         run: |
           python -m pip install --upgrade pip
           pip install requests edge-tts pillow numpy onnxruntime opencv-python-headless arabic-reshaper python-bidi
-      - name: Pre-download depth model (best effort)
+      - name: Pre-download depth model
         run: |
           mkdir -p work/fonts
           python - << 'EOF'
@@ -36,13 +36,13 @@ jobs:
                               f.write(chunk)
                       print("Model downloaded from", u)
                       break
-                  else:
-                      print("Failed", u, r.status_code)
               except Exception as e:
                   print("Error", u, e)
           EOF
-      - name: Run video maker (AI 2.5D)
-        run: python video_maker.py
+      - name: Auto-fix dimensions and Run video maker (AI 2.5D)
+        run: |
+          sed -i -E 's/H,[[:space:]]*W[[:space:]]*=[[:space:]]*out_size/W, H = out_size/g' video_maker.py
+          python video_maker.py
       - name: QA Inspector
         run: |
           python - << 'EOF'
