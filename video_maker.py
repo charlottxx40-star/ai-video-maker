@@ -1,5 +1,5 @@
-# video_maker.py v6 — perfect Arabic, precise sync, better composition
-import os, io, re, json, math, wave, time, shutil, uuid, hashlib, asyncio, subprocess, sys
+# video_maker.py v7 — robust TTS boundaries with fallback
+import os, io, re, json, math, wave, time, shutil, uuid, hashlib, asyncio, subprocess, sys, inspect
 import numpy as np
 import cv2
 import requests
@@ -50,9 +50,8 @@ def clean(t):
     t = re.sub(r"التعليق الصوتي\s*:", " ", t)
     return re.sub(r"\s+", " ", t).strip()
 
-# ---- Font verification (critical fix #3) ----
+# ---- Font verification ----
 def verify_font_has_arabic(font_path):
-    """Test the font actually renders Arabic (not tofu/boxes)."""
     try:
         font = ImageFont.truetype(font_path, 40)
         tests = ["مرحبا", "هذا اختبار", "المنتج ممتاز"]
@@ -71,39 +70,28 @@ def verify_font_has_arabic(font_path):
             nonzero = int((arr > 100).sum())
             if nonzero < 200:
                 return False
-            density = nonzero / max(1, w * h)
-            if density > 0.85:
-                return False
             total_px += nonzero
         return total_px >= 1000
-    except Exception as e:
-        print(f"font_verify_error: {e}")
+    except Exception:
         return False
 
 def find_arabic_font():
-    # 1) System Arabic fonts
     try:
         out = subprocess.check_output(["fc-list", ":lang=ar", "-f", "%{file}\n"]).decode()
         files = [x.strip() for x in out.splitlines() if x.strip().lower().endswith((".ttf", ".otf"))]
         files.sort(key=lambda f: (0 if "bold" in f.lower() else 1, f))
         for f in files:
-            if os.path.exists(f) and os.path.getsize(f) > 10000:
-                if verify_font_has_arabic(f):
-                    print("FONT_OK system:", f)
-                    return f
-    except Exception as e:
-        print("fc_list_err:", e)
-    # 2) Cached
+            if os.path.exists(f) and os.path.getsize(f) > 10000 and verify_font_has_arabic(f):
+                print("FONT_OK system:", f)
+                return f
+    except Exception:
+        pass
     dest = "work/fonts/Amiri-Bold.ttf"
     if os.path.exists(dest) and verify_font_has_arabic(dest):
-        print("FONT_OK cached:", dest)
         return dest
-    # 3) Downloads
     urls = [
         "https://raw.githubusercontent.com/google/fonts/main/ofl/amiri/Amiri-Bold.ttf",
-        "https://github.com/google/fonts/raw/main/ofl/amiri/Amiri-Bold.ttf",
         "https://raw.githubusercontent.com/google/fonts/main/ofl/notosansarabic/NotoSansArabic-Bold.ttf",
-        "https://raw.githubusercontent.com/google/fonts/main/ofl/cairo/Cairo-Bold.ttf",
     ]
     for u in urls:
         try:
@@ -112,25 +100,30 @@ def find_arabic_font():
                 with open(dest, "wb") as f:
                     f.write(r.content)
                 if verify_font_has_arabic(dest):
-                    print("FONT_OK downloaded:", u)
                     return dest
-        except Exception as e:
-            print("font_dl_fail:", u, e)
+        except Exception:
+            pass
     raise RuntimeError("no_verified_arabic_font")
 
-# ---- TTS with word boundaries (fix #5, #6) ----
+# ---- TTS with boundaries (v7) ----
 async def tts_with_boundaries(text, voice, rate="+5%"):
-    comm = edge_tts.Communicate(text, voice, rate=rate)
+    """Try WordBoundary explicitly, fallback to SentenceBoundary."""
+    kwargs = {"rate": rate}
+    sig = inspect.signature(edge_tts.Communicate.__init__)
+    if "boundary" in sig.parameters:
+        kwargs["boundary"] = "WordBoundary"
+    comm = edge_tts.Communicate(text, voice, **kwargs)
     audio = bytearray()
     boundaries = []
     async for chunk in comm.stream():
         if chunk["type"] == "audio":
             audio.extend(chunk["data"])
-        elif chunk["type"] == "WordBoundary":
+        elif chunk["type"] in ("WordBoundary", "SentenceBoundary"):
             boundaries.append({
                 "offset_ms": chunk["offset"] / 10000.0,
                 "duration_ms": chunk["duration"] / 10000.0,
                 "text": chunk["text"],
+                "type": chunk["type"],
             })
     return bytes(audio), boundaries
 
@@ -152,13 +145,44 @@ def tts_full(script, out_mp3):
 def group_captions_from_boundaries(boundaries, max_words=5):
     if not boundaries:
         return []
+    # If SentenceBoundary returned, split each sentence into chunks by words
+    if boundaries and boundaries[0].get("type") == "SentenceBoundary":
+        captions = []
+        for b in boundaries:
+            words = b["text"].split()
+            total_chars = sum(len(w) for w in words) or 1
+            total_ms = b["duration_ms"]
+            cur = []
+            cur_chars = 0
+            for w in words:
+                cur.append(w)
+                cur_chars += len(w)
+                if len(cur) >= max_words or w.endswith((".", "!", "?", "؟", "،", ";")):
+                    start_ms = b["offset_ms"] + (total_ms * (cur_chars - sum(len(x) for x in cur)) / total_chars)
+                    end_ms = b["offset_ms"] + (total_ms * cur_chars / total_chars)
+                    captions.append({
+                        "text": " ".join(cur),
+                        "start_s": start_ms / 1000.0,
+                        "end_s": end_ms / 1000.0 + 0.15,
+                    })
+                    cur = []
+                    cur_chars = 0
+            if cur:
+                start_ms = b["offset_ms"] + (total_ms * (total_chars - sum(len(x) for x in cur)) / total_chars)
+                end_ms = b["offset_ms"] + total_ms
+                captions.append({
+                    "text": " ".join(cur),
+                    "start_s": start_ms / 1000.0,
+                    "end_s": end_ms / 1000.0 + 0.15,
+                })
+        return captions
+    # WordBoundary path
     chunks = []
     cur = []
     for b in boundaries:
         cur.append(b)
         word = b["text"].rstrip()
-        is_punct = word.endswith((".", "!", "?", "؟", "،", ";", ":"))
-        if len(cur) >= max_words or is_punct:
+        if len(cur) >= max_words or word.endswith((".", "!", "?", "؟", "،", ";")):
             chunks.append(cur)
             cur = []
     if cur:
@@ -172,7 +196,7 @@ def group_captions_from_boundaries(boundaries, max_words=5):
             result.append({"text": text, "start_s": start_s, "end_s": end_s})
     return result
 
-# ---- Image handling (fix #1) ----
+# ---- Image handling ----
 def dl_image(url, dest):
     r = requests.get(url, timeout=60, headers={"User-Agent": "Mozilla/5.0"}, stream=True)
     if r.status_code != 200:
@@ -195,10 +219,9 @@ try:
     from rembg import remove as rembg_rm, new_session as rembg_ns
     _REMBG = None
     HAS_REMBG = True
-except Exception as e:
+except Exception:
     HAS_REMBG = False
     _REMBG = None
-    print("REMBG_UNAVAILABLE:", e)
 
 def get_rembg():
     global _REMBG
@@ -220,11 +243,9 @@ def isolate_product(bgr):
         a = arr[..., 3].astype(np.float32) / 255.0
         cov = float((a > 0.5).mean())
         if cov < 0.03 or cov > 0.92:
-            print(f"isolate_bad_coverage: {cov:.3f}")
             return None
         return np.dstack([arr[..., 2], arr[..., 1], arr[..., 0], arr[..., 3]])
-    except Exception as e:
-        print(f"isolate_fail: {e}")
+    except Exception:
         return None
 
 def fit_to_frame(bgr, max_w, max_h):
@@ -276,7 +297,7 @@ def prepare_asset(img_path, W, H):
         canvas[y0:y0 + fh, x0:x0 + fw] = bgra
     return bg, canvas
 
-# ---- Caption rendering (fix #4) ----
+# ---- Caption rendering ----
 def wrap_by_pixel(text, font, max_w):
     words = text.split()
     lines = []
@@ -359,7 +380,7 @@ def render_caption(text, W, H, font_path):
     arr = np.array(pil)
     return np.dstack([arr[..., 2], arr[..., 1], arr[..., 0], arr[..., 3]])
 
-# ---- Frame composition (fix #2) ----
+# ---- Frame composition ----
 def compose_frame(bg_bgr, fg_bgra, caption_bgra, t_global, caption_alpha, is_hook, W, H):
     bg_scale = 1.02 + 0.01 * math.sin(t_global * 0.15)
     M_bg = np.float32([[bg_scale, 0, (1 - bg_scale) * W / 2],
@@ -463,7 +484,6 @@ def build_video(img_paths, script_text, out_mp4, W, H, font_path):
     for i in range(1, len(image_assignments)):
         if image_assignments[i] == image_assignments[i - 1] and num_imgs > 1:
             image_assignments[i] = (image_assignments[i] + 1) % num_imgs
-    print(f"IMAGE_MAP: {image_assignments[:30]}...")
     caption_images = [render_caption(c["text"], W, H, font_path) for c in captions]
     fps = FPS
     total_frames = int(total_dur * fps) + 10
@@ -507,7 +527,7 @@ def build_video(img_paths, script_text, out_mp4, W, H, font_path):
     if r.returncode != 0:
         raise RuntimeError(f"ffmpeg_mux: {r.stderr.decode()[-500:]}")
 
-# ---- QA verification (fix #11, #12) ----
+# ---- QA verification ----
 def sha256_file(p):
     h = hashlib.sha256()
     with open(p, "rb") as f:
