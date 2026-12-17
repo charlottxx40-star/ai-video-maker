@@ -1,0 +1,32 @@
+name: Arabic Test
+on:
+  workflow_dispatch:
+jobs:
+  test:
+    runs-on: ubuntu-22.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install ffmpeg and Arabic fonts
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y ffmpeg fonts-noto-core
+          echo "=== Available Arabic fonts ==="
+          fc-list :lang=ar | head -20
+          echo "=== libass check ==="
+          ffmpeg -filters 2>/dev/null | grep -E "ass|subtitles" || echo "NO_LIBASS"
+      - name: Setup Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - name: Run Arabic test
+        run: python arabic_test.py
+      - name: Upload test images
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: arabic-test
+          path: |
+            arabic_test_*.png
+            arabic_test.mp4
+            test.ass
